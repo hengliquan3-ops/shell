@@ -2,8 +2,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
-#include<sys/wait.h>
-#include<fcntl.h>
+#include <sys/wait.h>
+#include <fcntl.h>
+#include <errno.h>
+#include <signal.h>
 
 #define COLOR_GREEN "\033[1;32m"
 #define COLOR_RESET "\033[0m"
@@ -25,6 +27,27 @@ typedef struct{
     int argc;
     RedirectInfo redir;
 }SimpleCommand;
+
+//信号处理
+void sigchld_handler(int sig){
+    (void)sig;
+    int saved_errno=errno;
+    while(waitpid(-1,NULL,WNOHANG)>0){
+        ;
+    }
+    errno=saved_errno;
+}
+
+void setup_signals(void){
+    signal(SIGINT,SIG_IGN);
+    signal(SIGQUIT,SIG_IGN);
+    struct sigaction sa;
+    memset(&sa,0,sizeof(sa));
+    sa.sa_handler=sigchld_handler;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags=SA_RESTART;
+    sigaction(SIGCHLD,&sa,NULL);
+}
 
 //处理内建命令
 void handle_cd(int argc,char*argv[]){
@@ -150,8 +173,37 @@ int prase_simple_command(char*seg,SimpleCommand*cmd){
   return cmd->argc>0;
 }
 
+//前台等待辅助
+void wait_foreground(pid_t pid){
+    int status;
+    while(waitpid(pid,&status,0)==-1){
+        if(errno!=EINTR){
+            break;
+        }
+    }
+}
+
 //执行
 void execute_command(char*line){
+    int background=0;
+    size_t len=strlen(line);
+    while(len>0&&(line[len-1]==' '||line[len-1]=='\t')){
+        line[--len]='\0';
+
+    }
+
+    if(len>0&&line[len-1]=='&'){
+        background=1;
+        line[--len]='\0';
+        while(len>0&&(line[len-1]==' '||line[len-1]=='\t')){
+            line[--len]='\0';
+        }
+    }
+
+    if(len==0){
+        return;
+    }
+
     SimpleCommand cmds[MAX_CMDS];
     int cmd_count=0;
 
@@ -186,8 +238,13 @@ void execute_command(char*line){
     //子进程的处理
     if(pid<0){
         perror("fork");
+        return;
     }
-    else if(pid==0){
+    if(pid==0){
+        if(!background){
+            signal(SIGINT,SIG_DFL);
+            signal(SIGQUIT,SIG_DFL);
+        }
         if(c->redir.in_file){
             apply_one_redirect(c->redir.in_file,1,0);
         }
@@ -199,10 +256,9 @@ void execute_command(char*line){
         perror("super_shell execution failed");
         exit(EXIT_FAILURE);
     }
-    //fujinchengchuli
-    else{
-        int status;
-        waitpid(pid,&status,0);
+    
+    if(!background){
+        wait_foreground(pid);
     }
     return;
 }
@@ -216,6 +272,14 @@ void execute_command(char*line){
         if(i<cmd_count-1){
             if(pipe(pipefd)<0){
                 perror("pipe");
+                if(in_fd!=STDIN_FILENO&&in_fd!=-1){
+                    close(in_fd);
+                }
+                if(!background){
+                    for(int j=0;j<pids_count;j++){
+                        wait_foreground(pids[j]);
+                    }
+                }
                 return;
             }
             out_fd=pipefd[1];
@@ -226,15 +290,25 @@ void execute_command(char*line){
         pid_t pid=fork();
         if(pid<0){
             perror("fork");
+            if(pipefd[0]!=-1)close(pipefd[0]);
+            if(pipefd[1]!=-1)close(pipefd[1]);
+            if(in_fd!=STDIN_FILENO && in_fd!=-1)close(in_fd);
+            if(!background){
+                for(int j=0;j<pids_count;j++)wait_foreground(pids[j]);
+            }
             return;
         }
         if(pid==0){
+            if(!background){
+            signal(SIGINT,SIG_DFL);
+            signal(SIGQUIT,SIG_DFL);
+        }
             if(i==0){
                 if(cmds[i].redir.in_file){
                     apply_one_redirect(cmds[i].redir.in_file,1,0);
                 }
             }else{
-                if(in_fd!=STDIN_FILENO){
+                if(in_fd!=STDIN_FILENO&&in_fd!=-1){
                     dup2(in_fd,STDIN_FILENO);
                 }
             }
@@ -247,7 +321,7 @@ void execute_command(char*line){
             }
         if(pipefd[0]!=-1)close(pipefd[0]);
         if(pipefd[1]!=-1)close(pipefd[1]);
-        if(in_fd!=STDIN_FILENO)close(in_fd);
+        if(in_fd!=STDIN_FILENO&&in_fd!=-1)close(in_fd);
 
         execvp(cmds[i].argv[0],cmds[i].argv);
         perror("super_shell execution failed");
@@ -256,20 +330,25 @@ void execute_command(char*line){
         //父进程
         pids[pids_count++]=pid;
         if(pipefd[1]!=-1)close(pipefd[1]);
-        if(in_fd!=STDIN_FILENO)close(in_fd);
+        if(in_fd!=STDIN_FILENO&&in_fd!=-1)close(in_fd);
         if(i<cmd_count-1)in_fd=pipefd[0];
+        else{
+            in_fd=-1;
+        }
     }
-    if (in_fd != STDIN_FILENO) close(in_fd);
+    if (in_fd != STDIN_FILENO&&in_fd!=-1)close(in_fd);
 
-    
+    if(!background){
     for (int i=0;i<pids_count;i++) {
-        int status;
-        waitpid(pids[i],&status,0);
+        wait_foreground(pids[i]);
+    }
     }
 }
 
 
 int main(){
+    setup_signals();
+
     char *line=NULL;
     size_t bufsize=0;
     ssize_t nread;
@@ -277,12 +356,18 @@ int main(){
     while(1){
         printf(COLOR_GREEN"[xxx@super-shell]$ "COLOR_RESET);
         fflush(stdout);//刷新缓冲区
+        
+        errno=0;
 
         //读取
         nread=getline(&line,&bufsize,stdin);
 
         //nread读取EFO时为-1,处理错误
         if(nread==-1){
+            if(errno==EINTR){
+                clearerr(stdin);
+                continue;
+            }
             printf("\n");
             break;
         }
