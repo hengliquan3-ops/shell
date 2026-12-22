@@ -100,13 +100,13 @@ void apply_one_redirect(const char*file,int is_input,int append){
         int fd=open(file,O_RDONLY);
         if(fd<0){
             perror(file);
-            exit(EXIT_FAILURE);
+            _exit(EXIT_FAILURE);
         }
         if(fd!=STDIN_FILENO){
             if(dup2(fd,STDIN_FILENO)<0){
                 perror("dup2 stdin");
                 close(fd);
-                exit(EXIT_FAILURE);
+                _exit(EXIT_FAILURE);
             }
             close(fd);
         }
@@ -115,17 +115,22 @@ void apply_one_redirect(const char*file,int is_input,int append){
         int fd=open(file,flags,0644);
         if(fd<0){
         perror(file);
-        exit(EXIT_FAILURE);
+        _exit(EXIT_FAILURE);
         }
         if(fd!=STDOUT_FILENO){
         if(dup2(fd,STDOUT_FILENO)<0){
             perror("dup2 stdout");
             close(fd);
-            exit(EXIT_FAILURE);
+            _exit(EXIT_FAILURE);
         }
         close(fd);
     }
   }
+}
+
+//判断能否作为文件名
+int is_redirect_filename(const char*token){
+    return token!=NULL&&strcmp(token,"<")!=0&&strcmp(token,">")!=0&&strcmp(token,">>")!=0&&strcmp(token,"&")!=0;
 }
 
 //解析单段命令
@@ -139,33 +144,34 @@ int prase_simple_command(char*seg,SimpleCommand*cmd){
     while(token!=NULL){
         if(strcmp(token,"<")==0){
             char *file=strtok(NULL," \t\n");
-            if(file==NULL){
-                fprintf(stderr,"syntax error: missing file after <\n");
+            if(!is_redirect_filename(file)){
+                fprintf(stderr,"syntax error: excepted filename after <\n");
                 return 0;
             }
             cmd->redir.in_file = file;
         }else if(strcmp(token,">")==0){
             char *file=strtok(NULL," \t\n");
-            if(file==NULL){
-                fprintf(stderr,"syntax error: missing file after >\n");
+            if(!is_redirect_filename(file)){
+                fprintf(stderr,"syntax error: excepted filename after >\n");
                 return 0;
             }
             cmd->redir.out_file = file;
             cmd->redir.out_append=0;
         }else if(strcmp(token,">>")==0){
             char *file=strtok(NULL," \t\n");
-            if(file==NULL){
-                fprintf(stderr,"syntax error: missing file after >>\n");
+            if(!is_redirect_filename(file)){
+                fprintf(stderr,"syntax error: excepted filename after >>\n");
                 return 0;
             }
             cmd->redir.out_file = file;
             cmd->redir.out_append=1;
         }
         else{
-            if(cmd->argc<MAX_ARGS-1){
-               cmd->argv[cmd->argc++]=token;
-
+            if(cmd->argc>=MAX_ARGS-1){
+               fprintf(stderr,"syntax error: too many arguments\n");
+               return 0;
             }
+            cmd->argv[cmd->argc++]=token;
     }
     token=strtok(NULL," \t\n");
   }
@@ -181,6 +187,28 @@ void wait_foreground(pid_t pid){
             break;
         }
     }
+}
+
+//检查每一段管道中是否都有内容
+int check_pipe_syntax(const char*line){
+    int has_content=0;
+
+    for(size_t i=0;line[i]!='\0';i++){
+        if(line[i]=='|'){
+            if(!has_content){
+                fprintf(stderr,"syntax error near unexpected token '|'\n");
+                return 0;
+            }
+            has_content=0;
+        }else if(line[i]!=' '&&line[i]!='\t'&&line[i]!='\n'){
+            has_content=1;
+        }
+    }
+    if(!has_content){
+        fprintf(stderr,"syntax error near unexpected token '|'\n");
+        return 0;
+    }
+    return 1;
 }
 
 //执行
@@ -203,7 +231,10 @@ void execute_command(char*line){
     if(len==0){
         return;
     }
-
+    
+    if(!check_pipe_syntax(line)){
+        return;
+    }
     SimpleCommand cmds[MAX_CMDS];
     int cmd_count=0;
 
@@ -215,9 +246,6 @@ void execute_command(char*line){
             return;
         }
         if(!prase_simple_command(seg,&cmds[cmd_count])){//空语段，语法错
-            if(cmd_count>0||strtok_r(NULL,"|",&saveptr)!=NULL){
-                fprintf(stderr,"syntax error near unexpected token '|'\n");
-            }
             return;
         }
         cmd_count++;
@@ -247,6 +275,8 @@ void execute_command(char*line){
         }
         if(c->redir.in_file){
             apply_one_redirect(c->redir.in_file,1,0);
+        }else if(background){
+            apply_one_redirect("/dev/null",1,0);
         }
         if(c->redir.out_file){
             apply_one_redirect(c->redir.out_file,0,c->redir.out_append);
@@ -254,7 +284,7 @@ void execute_command(char*line){
         }
         execvp(c->argv[0],c->argv);
         perror("super_shell execution failed");
-        exit(EXIT_FAILURE);
+        _exit(EXIT_FAILURE);
     }
     
     if(!background){
@@ -307,13 +337,23 @@ void execute_command(char*line){
                 if(cmds[i].redir.in_file){
                     apply_one_redirect(cmds[i].redir.in_file,1,0);
                 }
-            }else{
+                else if(background){
+                    apply_one_redirect("/dev/null",1,0);
+                }
+            }
+            else{
                 if(in_fd!=STDIN_FILENO&&in_fd!=-1){
-                    dup2(in_fd,STDIN_FILENO);
+                    if(dup2(in_fd,STDIN_FILENO)==-1){
+                        perror("dup2 stdin");
+                        _exit(EXIT_FAILURE);
+                    }
                 }
             }
             if(i<cmd_count-1){
-                dup2(out_fd,STDOUT_FILENO);
+                if(dup2(out_fd,STDOUT_FILENO)==-1){
+                        perror("dup2 stdout");
+                        _exit(EXIT_FAILURE);
+                    }
             }else{
                 if(cmds[i].redir.out_file){
                     apply_one_redirect(cmds[i].redir.out_file,0,cmds[i].redir.out_append);
@@ -325,7 +365,7 @@ void execute_command(char*line){
 
         execvp(cmds[i].argv[0],cmds[i].argv);
         perror("super_shell execution failed");
-        exit(EXIT_FAILURE);
+        _exit(EXIT_FAILURE);
         }
         //父进程
         pids[pids_count++]=pid;
