@@ -39,14 +39,26 @@ void sigchld_handler(int sig){
 }
 
 void setup_signals(void){
-    signal(SIGINT,SIG_IGN);
-    signal(SIGQUIT,SIG_IGN);
+    if(signal(SIGINT,SIG_IGN)==SIG_ERR){
+        perror("signal SIGINT");
+        exit(EXIT_FAILURE);
+    }
+    if(signal(SIGQUIT,SIG_IGN)==SIG_ERR){
+        perror("signal SIGQUIT");
+        exit(EXIT_FAILURE);
+    }
     struct sigaction sa;
     memset(&sa,0,sizeof(sa));
     sa.sa_handler=sigchld_handler;
-    sigemptyset(&sa.sa_mask);
+    if(sigemptyset(&sa.sa_mask)==-1){
+        perror("sigemptyest");
+        exit(EXIT_FAILURE);
+    }
     sa.sa_flags=SA_RESTART;
-    sigaction(SIGCHLD,&sa,NULL);
+    if(sigaction(SIGCHLD,&sa,NULL)){
+        perror("sigaction SIGCHLD");
+        exit(EXIT_FAILURE);
+    }
 }
 
 //处理内建命令
